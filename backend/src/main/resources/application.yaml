@@ -34,9 +34,11 @@ studyai:
         # 默认使用兼容地址；如不可用，设置 BAILIAN_BASE_URL=https://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
         base-url: ${BAILIAN_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
         api-key: ${BAILIAN_API_KEY:sk-8ce844234df540ae89dbf014f6ad675c}
-        model: qwen4-max
-        # 作业图片批改使用独立的视觉模型，可通过环境变量覆盖
-        vision-model: ${BAILIAN_VISION_MODEL:qwen3-vl-plus}
+        model: glm-5.4
+        # 作业图片批改使用独立的视觉模型，可通过环境变量覆盖；模型 ID 区分大小写，以端点 /models 列表为准
+        vision-model: ${BAILIAN_VISION_MODEL:qwen3.8-flash}
+        # 视觉模型走百炼专属 MaaS 工作空间端点，与通用 base-url 不同；为空时回退 base-url
+        vision-base-url: ${BAILIAN_VISION_BASE_URL:https://ws-uncdsnwgx1y22fqt.cn-beijing.maas.aliyuncs.com/compatible-mode/v1}
         # 百炼 DeepSeek 使用 enable_search 协议开启联网搜索
         web-search-enabled: true
         web-search-protocol: bailian
@@ -58,6 +60,16 @@ studyai:
   knowledge-tree:
     redis-key-prefix: "studyai:knowledge-tree:"
     redis-ttl: 30d
+  ocr:
+    # 本地 OCR（mica-ppocr / PP-OCRv6）：先识别作业图片文字再调文本大模型批改；引擎不可用时自动回退视觉模型
+    enabled: ${STUDYAI_OCR_ENABLED:true}
+    # 模型目录需包含 det.onnx / rec.onnx / dict.txt（已放在 backend/models/ppocr-v6/small）；
+    # 相对路径基于进程工作目录，从项目根启动时为 ./backend/models/...，可设 STUDYAI_OCR_MODEL_DIR 为绝对路径
+    model-dir: ${STUDYAI_OCR_MODEL_DIR:./backend/models/ppocr-v6/small}
+    # ONNX 推理线程数，建议设为 CPU 物理核数
+    intra-op-threads: 4
+    # OCR 有效字符低于该阈值视为识别失败，回退视觉模型
+    min-text-length: 30
   auth:
     # JWT 签名密钥，生产环境请通过环境变量覆盖
     jwt-secret: ${STUDYAI_JWT_SECRET:studyai-dev-jwt-secret-change-in-prod}

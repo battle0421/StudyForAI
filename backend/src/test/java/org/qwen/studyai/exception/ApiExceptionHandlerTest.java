@@ -73,4 +73,27 @@ class ApiExceptionHandlerTest {
         assertEquals(HttpStatus.BAD_GATEWAY, response.getStatusCode());
         assertTrue(response.getBody().get("error").contains("API Key"));
     }
+
+    @Test
+    void mapsLangChain4jHttpExceptionToSameFriendlyMessage() {
+        // 切换到 LangChain4j 调用层后，欠费友好提示仍按 statusCode + message 关键字生效
+        dev.langchain4j.exception.HttpException exception = new dev.langchain4j.exception.HttpException(
+                400, "Bad Request: {\"error\":{\"code\":\"Arrearage\"}}");
+
+        ResponseEntity<Map<String, String>> response = handler.handleLangChainHttpError(exception);
+
+        assertEquals(HttpStatus.PAYMENT_REQUIRED, response.getStatusCode());
+        assertTrue(response.getBody().get("error").contains("欠费"));
+    }
+
+    @Test
+    void mapsLangChain4jNotFoundToModelUnsupportedHint() {
+        dev.langchain4j.exception.HttpException exception = new dev.langchain4j.exception.HttpException(
+                404, "Not Found: {\"error\":{\"code\":\"model_not_supported\"}}");
+
+        ResponseEntity<Map<String, String>> response = handler.handleLangChainHttpError(exception);
+
+        assertEquals(HttpStatus.BAD_GATEWAY, response.getStatusCode());
+        assertTrue(response.getBody().get("error").contains("视觉理解模型"));
+    }
 }

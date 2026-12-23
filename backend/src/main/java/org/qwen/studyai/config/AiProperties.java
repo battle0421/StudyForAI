@@ -41,6 +41,8 @@ public class AiProperties {
         private String model;
         /** 图片理解模型名称；为空表示该提供商不支持图片批改 */
         private String visionModel;
+        /** 图片理解模型专用接口地址（如百炼专属 MaaS 工作空间端点）；为空时复用 base-url */
+        private String visionBaseUrl;
         /** 是否启用提供商原生联网搜索（知识树生成时生效） */
         private boolean webSearchEnabled;
         /** 联网搜索协议：deepseek（官方工具）/ bailian（enable_search） */

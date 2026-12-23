@@ -2,6 +2,7 @@ package org.qwen.studyai.service;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.qwen.studyai.dto.ChatMessage;
 import org.qwen.studyai.dto.HomeworkReviewResponse;
 import org.qwen.studyai.dto.ImageContent;
 import org.qwen.studyai.dto.PointRefView;
@@ -24,8 +25,10 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * 作业图片批改服务：校验图片、把学生知识树的知识点清单注入视觉模型提示词，
- * 要求模型输出结构化 JSON 逐题结果，解析校验后落库（批改记录 + 题目明细 + 知识点节点关联）。
+ * 作业图片批改服务：优先本地 OCR（mica-ppocr）先把图片识别为文字、再调文本大模型批改，
+ * OCR 不可用或文本模型失败时自动降级回视觉模型直传图片。
+ * 把学生知识树的知识点清单注入提示词，要求模型输出结构化 JSON 逐题结果，
+ * 解析校验后落库（批改记录 + 题目明细 + 知识点节点关联）。
  * 学生该学科尚无知识树时退化为 AI 自由文本标注章节知识点，流程不阻断。
  */
 @Slf4j
@@ -38,6 +41,8 @@ public class HomeworkReviewService {
     private static final long MAX_REQUEST_SIZE = 10 * 1024 * 1024;
     /** 知识点过多时提示词降级为「单元 > 知识点」两级，控制注入体积 */
     private static final int TWO_LEVEL_THRESHOLD = 220;
+    /** OCR 文本注入提示词的长度上限，超出截断防止提示词膨胀 */
+    private static final int MAX_OCR_CHARS = 8000;
 
     private static final String JSON_SYSTEM_PROMPT = """
             你是一位经验丰富的小学作业批改老师，请仔细阅读学生上传的作业图片，逐题完成批改。
@@ -49,10 +54,21 @@ public class HomeworkReviewService {
             字符串内不要出现未转义的引号与换行。
             """;
 
+    /** 本地 OCR 前置流程的系统提示词：模型不再看图，基于 OCR 文本批改 */
+    private static final String OCR_SYSTEM_PROMPT = """
+            你是一位经验丰富的小学作业批改老师。学生作业图片已由本地 OCR 预先识别为文字（识别内容附在用户消息中），请逐题完成批改。
+            工作流程（必须严格遵守）：
+            第一步：从 OCR 文本中梳理每道题的题目内容（含选项、填空等）与学生的实际作答（通常紧跟题目或在括号/横线上）。
+            第二步：自己先判断正确答案，再与学生作答对比。
+            你只输出严格合法的 JSON：不输出任何解释、前后缀文字或 Markdown 代码块，
+            字符串内不要出现未转义的引号与换行。
+            """;
+
     private final AiChatService chatService;
     private final AiProviderManager providerManager;
     private final KnowledgeNodeService knowledgeNodeService;
     private final HomeworkReviewRepository reviewRepository;
+    private final OcrService ocrService;
     private final ObjectMapper objectMapper;
 
     /** 解析结果：整体建议 + 逐题结构化明细（points 已通过清单校验） */
@@ -74,8 +90,26 @@ public class HomeworkReviewService {
         log.info("作业批改：studentId={}, subject={}, grade={}, semester={}, 知识点清单={} 个",
                 studentId, subject, grade, semester, points.size());
 
-        String prompt = buildPrompt(imageContents.size(), grade, semester, subject, note, points);
-        String reply = chatService.chatWithImages(providerName, JSON_SYSTEM_PROMPT, prompt, imageContents);
+        String prompt = buildPrompt(imageContents.size(), grade, semester, subject, note, points, null);
+        // 本地 OCR 前置：识别成功则走文本大模型（省视觉调用），失败自动回退视觉模型直传图片
+        String ocrText = ocrService.recognize(imageContents);
+        String reply = null;
+        if (StringUtils.hasText(ocrText)) {
+            log.info("批改走 OCR 文本链路：将 {} 字符的本地 OCR 结果注入提示词后调用文本模型", ocrText.length());
+            try {
+                reply = chatService.chat(providerName, List.of(
+                        ChatMessage.system(OCR_SYSTEM_PROMPT),
+                        ChatMessage.user(buildPrompt(imageContents.size(), grade, semester, subject,
+                                note, points, truncateOcr(ocrText)))));
+            } catch (Exception e) {
+                log.warn("OCR 文本批改失败，回退视觉模型：{}", e.getMessage());
+            }
+        } else {
+            log.info("本地 OCR 无可用结果，本次批改直接走视觉模型传图");
+        }
+        if (!StringUtils.hasText(reply)) {
+            reply = chatService.chatWithImages(providerName, JSON_SYSTEM_PROMPT, prompt, imageContents);
+        }
         if (!StringUtils.hasText(reply)) {
             throw new IllegalStateException("AI 没有返回批改结果，请稍后重试");
         }
@@ -235,13 +269,25 @@ public class HomeworkReviewService {
     }
 
     private String buildPrompt(int pages, String grade, String semester, String subject, String note,
-                               List<KnowledgeNodeService.PointRef> points) {
+                               List<KnowledgeNodeService.PointRef> points, String ocrText) {
+        boolean fromOcr = StringUtils.hasText(ocrText);
         StringBuilder sb = new StringBuilder();
-        sb.append("请批改下面上传的作业图片，共 ").append(pages).append(" 页。\n")
-                .append("年级：").append(displayValue(grade, "未指定"))
+        if (fromOcr) {
+            sb.append("学生作业共 ").append(pages)
+                    .append(" 页，已由本地 OCR 识别为下方文字，请逐题批改。\n");
+        } else {
+            sb.append("请批改下面上传的作业图片，共 ").append(pages).append(" 页。\n");
+        }
+        sb.append("年级：").append(displayValue(grade, "未指定"))
                 .append("；学期：").append(displayValue(semester, "未指定"))
                 .append("；学科：").append(displayValue(subject, "未指定")).append("\n")
                 .append("其他要求：").append(displayValue(note, "无")).append("\n");
+
+        if (fromOcr) {
+            sb.append("\n===== 本地 OCR 识别内容（手写体可能存在识别错误、排版丢失，题号按原文顺序推断）=====\n")
+                    .append(ocrText)
+                    .append("\n===== OCR 内容结束 =====\n");
+        }
 
         boolean linked = !points.isEmpty();
         if (linked) {
@@ -278,10 +324,19 @@ public class HomeworkReviewService {
         } else {
             sb.append("3. chapter/section/knowledge 依据题目内容简要标注，无法判断就留空字符串；\n");
         }
-        sb.append("4. 图片模糊、被遮挡或无法辨认的内容要明确标 UNCLEAR 并说明，绝对不要编造题目或答案；\n")
+        sb.append("4. ").append(fromOcr
+                        ? "OCR 文本中残缺、混乱或无法辨认的内容要明确标 UNCLEAR 并说明，不要编造题目或答案；\n"
+                        : "图片模糊、被遮挡或无法辨认的内容要明确标 UNCLEAR 并说明，绝对不要编造题目或答案；\n")
                 .append("5. 看不清学生写的什么就标 UNCLEAR，不要猜测；\n")
                 .append("6. 字符串内容用普通文本，不要使用 Markdown 符号、表格或 LaTeX。");
         return sb.toString();
+    }
+
+    /** OCR 文本超长截断，保留头部主体内容 */
+    private static String truncateOcr(String ocrText) {
+        return ocrText.length() <= MAX_OCR_CHARS
+                ? ocrText
+                : ocrText.substring(0, MAX_OCR_CHARS) + "\n（OCR 内容过长，后续已截断）";
     }
 
     /** 去掉可能存在的 Markdown 代码块包裹，截取首个 { 到末个 } */

@@ -38,15 +38,32 @@ public class ApiExceptionHandler {
 
     @ExceptionHandler(HttpClientErrorException.class)
     public ResponseEntity<Map<String, String>> handleHttpClientError(HttpClientErrorException e) {
-        String responseBody = e.getResponseBodyAsString();
+        return mapAiHttpError(e.getStatusCode().value(), e.getResponseBodyAsString());
+    }
+
+    /** LangChain4j 调用提供商返回非 2xx 时抛出：statusCode 精确，响应体在 message 中 */
+    @ExceptionHandler(dev.langchain4j.exception.HttpException.class)
+    public ResponseEntity<Map<String, String>> handleLangChainHttpError(dev.langchain4j.exception.HttpException e) {
+        return mapAiHttpError(e.statusCode(), e.getMessage());
+    }
+
+    /** LangChain4j 的非 HTTP 异常（超时、连接失败等） */
+    @ExceptionHandler(dev.langchain4j.exception.LangChain4jException.class)
+    public ResponseEntity<Map<String, String>> handleLangChain4j(dev.langchain4j.exception.LangChain4jException e) {
+        log.error("调用 AI 服务失败", e);
+        return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+                .body(Map.of("error", "调用 AI 服务失败，请检查网络与 API 配置"));
+    }
+
+    /** AI 上游 HTTP 错误统一映射：按响应体关键字与状态码给出友好提示 */
+    private ResponseEntity<Map<String, String>> mapAiHttpError(int status, String responseBody) {
         if (responseBody != null
                 && (responseBody.contains("Arrearage") || responseBody.contains("overdue-payment"))) {
-            log.warn("AI 服务账户欠费：status={}, body={}", e.getStatusCode(), responseBody);
+            log.warn("AI 服务账户欠费：status={}, body={}", status, responseBody);
             return ResponseEntity.status(HttpStatus.PAYMENT_REQUIRED)
                     .body(Map.of("error", "AI 服务账户已欠费，请先充值或切换到其他可用的视觉模型服务"));
         }
 
-        int status = e.getStatusCode().value();
         if (status == 401 || status == 403) {
             log.warn("AI 服务鉴权失败：status={}, body={}", status, responseBody);
             return ResponseEntity.status(HttpStatus.BAD_GATEWAY)

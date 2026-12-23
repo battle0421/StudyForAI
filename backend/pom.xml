@@ -33,6 +33,20 @@
             <scope>runtime</scope>
         </dependency>
 
+        <!-- 本地 OCR：mica-ppocr（PP-OCRv6 纯 Java ONNX 推理），模型文件由 studyai.ocr.model-dir 指定 -->
+        <dependency>
+            <groupId>net.dreamlu</groupId>
+            <artifactId>mica-ppocr-core</artifactId>
+            <version>1.2.7</version>
+        </dependency>
+
+        <!-- LangChain4j：统一的 AI 调用层（OpenAI 兼容），替代手写 HTTP 客户端 -->
+        <dependency>
+            <groupId>dev.langchain4j</groupId>
+            <artifactId>langchain4j-open-ai</artifactId>
+            <version>1.25.0</version>
+        </dependency>
+
         <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>

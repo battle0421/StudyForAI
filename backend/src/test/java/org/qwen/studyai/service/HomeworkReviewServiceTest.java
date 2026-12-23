@@ -3,6 +3,7 @@ package org.qwen.studyai.service;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.qwen.studyai.dto.ChatMessage;
 import org.qwen.studyai.dto.HomeworkReviewResponse;
 import org.qwen.studyai.dto.ImageContent;
 import org.qwen.studyai.repository.HomeworkReviewRepository;
@@ -24,6 +25,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -37,6 +39,7 @@ class HomeworkReviewServiceTest {
     private AiProviderManager providerManager;
     private KnowledgeNodeService nodeService;
     private HomeworkReviewRepository reviewRepository;
+    private OcrService ocrService;
     private HomeworkReviewService reviewService;
 
     @BeforeEach
@@ -45,8 +48,9 @@ class HomeworkReviewServiceTest {
         providerManager = mock(AiProviderManager.class);
         nodeService = mock(KnowledgeNodeService.class);
         reviewRepository = mock(HomeworkReviewRepository.class);
+        ocrService = mock(OcrService.class);
         reviewService = new HomeworkReviewService(
-                chatService, providerManager, nodeService, reviewRepository, new ObjectMapper());
+                chatService, providerManager, nodeService, reviewRepository, ocrService, new ObjectMapper());
     }
 
     @Test
@@ -120,6 +124,64 @@ class HomeworkReviewServiceTest {
         assertEquals(1, response.rightCount());
         assertEquals("加法入门", response.items().get(0).knowledge());
         assertTrue(response.items().get(0).points().isEmpty());
+    }
+
+    @Test
+    void usesLocalOcrTextBeforeCallingTextModel() {
+        MockMultipartFile image = new MockMultipartFile("images", "homework.png", "image/png", PNG_BYTES);
+        when(providerManager.resolveName("bailian")).thenReturn("bailian");
+        when(nodeService.listPoints(7L, "四年级", "下学期", "数学")).thenReturn(List.of(
+                new KnowledgeNodeService.PointRef(101, 0, 0, 0, "Unit 1", "Lesson 1", "名词复数")));
+        when(ocrService.recognize(anyList())).thenReturn("【第1页】\n1. two ___ (box) 学生作答: box");
+        when(chatService.chat(eq("bailian"), anyList())).thenReturn("""
+                {"summary":"注意名词复数","items":[
+                  {"seq":1,"result":"WRONG","question":"two ___ (box)","studentAnswer":"box",
+                   "pointIds":[101],"explanation":"应为 boxes"}]}
+                """);
+        when(reviewRepository.insertReview(anyLong(), anyString(), anyString(), anyString(), anyString(),
+                any(), anyBoolean(), anyString(), anyInt(), anyInt(), anyInt(), anyInt())).thenReturn(8L);
+        when(reviewRepository.insertItem(anyLong(), anyInt(), anyString(), anyString(), anyString(),
+                anyString(), anyString(), anyString(), anyString())).thenReturn(20L);
+
+        HomeworkReviewResponse response = reviewService.review(
+                new MockMultipartFile[]{image}, "bailian", "数学", "四年级", "下学期", null, 7L);
+
+        assertEquals(8L, response.reviewId());
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<ChatMessage>> messagesCaptor = ArgumentCaptor.forClass(List.class);
+        verify(chatService).chat(eq("bailian"), messagesCaptor.capture());
+        String userPrompt = messagesCaptor.getValue().stream()
+                .filter(m -> "user".equals(m.role())).findFirst().orElseThrow().content();
+        // OCR 文本与知识点清单编号均注入提示词，且不再调用视觉模型
+        assertTrue(userPrompt.contains("two ___ (box)"));
+        assertTrue(userPrompt.contains("[101]"));
+        verify(chatService, never()).chatWithImages(anyString(), anyString(), anyString(), anyList());
+    }
+
+    @Test
+    void fallsBackToVisionModelWhenOcrBasedCallFails() {
+        MockMultipartFile image = new MockMultipartFile("images", "homework.png", "image/png", PNG_BYTES);
+        when(providerManager.resolveName("bailian")).thenReturn("bailian");
+        when(ocrService.recognize(anyList())).thenReturn("【第1页】\n1. 1+1=2 学生作答 2");
+        when(chatService.chat(anyString(), anyList())).thenThrow(new RuntimeException("文本模型不可用"));
+        when(chatService.chatWithImages(anyString(), anyString(), anyString(), anyList()))
+                .thenReturn("""
+                        {"summary":"继续加油","items":[
+                          {"seq":1,"result":"RIGHT","question":"1+1=2","studentAnswer":"2",
+                           "chapter":"单元一","section":"加法","knowledge":"加法入门","explanation":"正确"}]}
+                        """);
+        when(reviewRepository.insertReview(anyLong(), anyString(), any(), any(), any(),
+                any(), anyBoolean(), any(), anyInt(), anyInt(), anyInt(), anyInt())).thenReturn(9L);
+        when(reviewRepository.insertItem(anyLong(), anyInt(), anyString(), anyString(), anyString(),
+                anyString(), anyString(), anyString(), anyString())).thenReturn(21L);
+
+        HomeworkReviewResponse response = reviewService.review(
+                new MockMultipartFile[]{image}, "bailian", "数学", "四年级", null, null, 7L);
+
+        // OCR 文本批改失败后自动回退视觉模型，流程不阻断
+        assertEquals(9L, response.reviewId());
+        assertEquals(1, response.rightCount());
+        verify(chatService).chatWithImages(anyString(), anyString(), anyString(), anyList());
     }
 
     @Test
