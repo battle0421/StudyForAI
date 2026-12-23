@@ -170,6 +170,29 @@ public class HomeworkReviewRepository {
         return map;
     }
 
+    /** 知识树重新生成后清理失效节点的批改关联，并同步刷新受影响批改的 linked 标记 */
+    public void removeNodeRefs(List<Long> nodeIds) {
+        if (nodeIds == null || nodeIds.isEmpty()) {
+            return;
+        }
+        List<Long> distinct = nodeIds.stream().distinct().toList();
+        Object[] args = distinct.toArray();
+        String placeholders = String.join(",", distinct.stream().map(ignored -> "?").toList());
+        List<Long> reviewIds = jdbcTemplate.queryForList(
+                "SELECT DISTINCT review_id FROM review_item_node WHERE node_id IN (" + placeholders + ")",
+                Long.class, args);
+        if (reviewIds.isEmpty()) {
+            return;
+        }
+        jdbcTemplate.update("DELETE FROM review_item_node WHERE node_id IN (" + placeholders + ")", args);
+        // 关联全部失效的批改退回未关联知识树状态（题目明细仍保留章节/知识点名称快照）
+        String reviewPlaceholders = String.join(",", reviewIds.stream().map(ignored -> "?").toList());
+        jdbcTemplate.update("UPDATE homework_review SET linked = 0"
+                + " WHERE id IN (" + reviewPlaceholders + ")"
+                + " AND NOT EXISTS (SELECT 1 FROM review_item_node"
+                + " WHERE review_item_node.review_id = homework_review.id)", reviewIds.toArray());
+    }
+
     /** 删除指定学生的全部批改记录（含明细与关联） */
     public void deleteByStudent(long studentId) {
         jdbcTemplate.update("""

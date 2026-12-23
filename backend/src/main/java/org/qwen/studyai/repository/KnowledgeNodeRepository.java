@@ -12,8 +12,8 @@ import java.sql.Types;
 import java.util.List;
 
 /**
- * 知识树节点持久化：章/节/知识点统一层级模型。
- * 重建策略为先按 tree_id 删除再插入，节点 ID 自增全局唯一。
+ * 知识树节点持久化：章/节/知识点统一层级模型（node_type 标记 CHAPTER/SECTION/POINT）。
+ * 重建策略为按标题路径对比：同名节点原地更新复用原 ID，失效节点批量删除，保证批改关联稳定。
  */
 @Repository
 @RequiredArgsConstructor
@@ -37,6 +37,24 @@ public class KnowledgeNodeRepository {
 
     public void deleteByStudent(long studentId) {
         jdbcTemplate.update("DELETE FROM knowledge_node WHERE student_id = ?", studentId);
+    }
+
+    public void deleteByIds(List<Long> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return;
+        }
+        String placeholders = String.join(",", ids.stream().map(ignored -> "?").toList());
+        jdbcTemplate.update("DELETE FROM knowledge_node WHERE id IN (" + placeholders + ")",
+                ids.toArray());
+    }
+
+    /** 原地更新已有节点（名称/位置/内容），主键不变，updated_at 由数据库自动刷新 */
+    public void updateNode(long id, Long parentId, String title, int sort, String payloadJson) {
+        jdbcTemplate.update("""
+                UPDATE knowledge_node
+                SET parent_id = ?, title = ?, sort = ?, payload = ?
+                WHERE id = ?
+                """, parentId, title, sort, payloadJson, id);
     }
 
     /** 插入单个节点并回查自增主键 */

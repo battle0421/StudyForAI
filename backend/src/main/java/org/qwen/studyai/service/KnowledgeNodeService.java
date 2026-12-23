@@ -2,6 +2,7 @@ package org.qwen.studyai.service;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.qwen.studyai.repository.HomeworkReviewRepository;
 import org.qwen.studyai.repository.KnowledgeNodeRepository;
 import org.qwen.studyai.repository.KnowledgeTreeRepository;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -10,11 +11,15 @@ import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 知识树节点服务：把知识树 JSON 拆成 knowledge_node 行（章/节/知识点统一层级模型），
@@ -27,6 +32,7 @@ public class KnowledgeNodeService {
 
     private final KnowledgeNodeRepository nodeRepository;
     private final KnowledgeTreeRepository treeRepository;
+    private final HomeworkReviewRepository reviewRepository;
     private final ObjectMapper objectMapper;
 
     /** 知识点引用：稳定 ID + 与知识树 JSON 一致的位置下标 + 路径名称 */
@@ -39,8 +45,9 @@ public class KnowledgeNodeService {
     }
 
     /**
-     * 按知识树 JSON 重建节点：先删后插，幂等。
-     * 节点顺序严格按 JSON 数组下标写入 sort，保证之后解析出的位置下标与前端渲染一致。
+     * 按知识树 JSON 增量更新节点：节点顺序严格按 JSON 数组下标写入 sort，保证位置下标与前端渲染一致。
+     * 同类型同标题路径的节点原地更新并复用原 ID（历史批改关联继续有效），
+     * 新树中已不存在的节点删除并同步清理 review_item_node 关联。
      */
     public int rebuild(long treeId, long studentId, String contentJson) {
         JsonNode root;
@@ -54,28 +61,44 @@ public class KnowledgeNodeService {
         if (chapters == null || !chapters.isArray()) {
             return 0;
         }
-        nodeRepository.deleteByTree(treeId);
+        // 把已有节点按标题路径建索引，重新生成时同名节点优先复用
+        List<KnowledgeNodeRepository.NodeRow> oldRows = nodeRepository.listByTree(treeId);
+        Map<Long, KnowledgeNodeRepository.NodeRow> oldById = new HashMap<>();
+        for (KnowledgeNodeRepository.NodeRow row : oldRows) {
+            oldById.put(row.id(), row);
+        }
+        Map<String, Deque<Long>> reuseQueue = new HashMap<>();
+        for (KnowledgeNodeRepository.NodeRow row : oldRows) {
+            String key = pathKey(row, oldById);
+            if (key != null) {
+                reuseQueue.computeIfAbsent(key, ignored -> new ArrayDeque<>()).add(row.id());
+            }
+        }
+        Set<Long> keptIds = new HashSet<>();
+
         int count = 0;
         int chapterIndex = 0;
         for (JsonNode chapter : chapters) {
             String chapterTitle = chapter.path("title").asString("");
-            long chapterId = nodeRepository.insert(treeId, studentId, null, "CHAPTER",
-                    chapterTitle, chapterIndex, payloadOf(chapter));
+            long chapterId = upsert(reuseQueue, keptIds, treeId, studentId, null, "CHAPTER",
+                    "C:" + chapterTitle, chapterTitle, chapterIndex, payloadOf(chapter));
             count++;
             int sectionIndex = 0;
             JsonNode sections = chapter.get("sections");
             if (sections != null && sections.isArray()) {
                 for (JsonNode section : sections) {
                     String sectionTitle = section.path("title").asString("");
-                    long sectionId = nodeRepository.insert(treeId, studentId, chapterId, "SECTION",
-                            sectionTitle, sectionIndex, payloadOf(section));
+                    long sectionId = upsert(reuseQueue, keptIds, treeId, studentId, chapterId, "SECTION",
+                            "S:" + chapterTitle + "/" + sectionTitle, sectionTitle, sectionIndex, payloadOf(section));
                     count++;
                     int pointIndex = 0;
                     JsonNode points = section.get("points");
                     if (points != null && points.isArray()) {
                         for (JsonNode point : points) {
-                            nodeRepository.insert(treeId, studentId, sectionId, "POINT",
-                                    point.path("name").asString(""), pointIndex, payloadOf(point));
+                            String pointName = point.path("name").asString("");
+                            upsert(reuseQueue, keptIds, treeId, studentId, sectionId, "POINT",
+                                    "P:" + chapterTitle + "/" + sectionTitle + "/" + pointName,
+                                    pointName, pointIndex, payloadOf(point));
                             count++;
                             pointIndex++;
                         }
@@ -85,8 +108,52 @@ public class KnowledgeNodeService {
             }
             chapterIndex++;
         }
-        log.info("知识树节点已重建：treeId={}, studentId={}, 节点数={}", treeId, studentId, count);
+        // 新树中已不存在的节点：先清理批改关联再删节点，保证相关表数据一致
+        List<Long> removedIds = oldRows.stream()
+                .map(KnowledgeNodeRepository.NodeRow::id)
+                .filter(id -> !keptIds.contains(id))
+                .toList();
+        if (!removedIds.isEmpty()) {
+            reviewRepository.removeNodeRefs(removedIds);
+            nodeRepository.deleteByIds(removedIds);
+        }
+        log.info("知识树节点已重建：treeId={}, studentId={}, 节点数={}, 复用ID={}, 删除={}",
+                treeId, studentId, count, keptIds.size(), removedIds.size());
         return count;
+    }
+
+    /** 优先复用同标题路径的原节点（原地更新，updated_at 自动刷新），无匹配则插入新节点 */
+    private long upsert(Map<String, Deque<Long>> reuseQueue, Set<Long> keptIds, long treeId, long studentId,
+                        Long parentId, String nodeType, String pathKey, String title, int sort, String payload) {
+        Deque<Long> queue = reuseQueue.get(pathKey);
+        Long oldId = queue == null ? null : queue.poll();
+        if (oldId != null) {
+            nodeRepository.updateNode(oldId, parentId, title, sort, payload);
+            keptIds.add(oldId);
+            return oldId;
+        }
+        return nodeRepository.insert(treeId, studentId, parentId, nodeType, title, sort, payload);
+    }
+
+    /** 还原已有节点的唯一标题路径，类型前缀与生成时的路径约定保持一致 */
+    private String pathKey(KnowledgeNodeRepository.NodeRow row,
+                           Map<Long, KnowledgeNodeRepository.NodeRow> byId) {
+        KnowledgeNodeRepository.NodeRow parent =
+                row.parentId() == null ? null : byId.get(row.parentId());
+        return switch (row.nodeType()) {
+            case "CHAPTER" -> "C:" + row.title();
+            case "SECTION" -> parent == null ? null : "S:" + parent.title() + "/" + row.title();
+            case "POINT" -> {
+                if (parent == null) {
+                    yield null;
+                }
+                KnowledgeNodeRepository.NodeRow chapter =
+                        parent.parentId() == null ? null : byId.get(parent.parentId());
+                yield chapter == null ? null
+                        : "P:" + chapter.title() + "/" + parent.title() + "/" + row.title();
+            }
+            default -> null;
+        };
     }
 
     /** 只保留除子结构外的信息，避免 payload 冗余整棵子树 */
