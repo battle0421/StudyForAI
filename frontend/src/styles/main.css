@@ -1,0 +1,52 @@
+/* 全局样式：面向小学孩子的温暖明快风格 */
+:root {
+  --app-bg: #fdf6ec;
+  --primary: #ff9f43;
+  --primary-dark: #f0821e;
+  --text-main: #4a3f35;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif;
+  background: var(--app-bg);
+  color: var(--text-main);
+}
+
+#app {
+  min-height: 100vh;
+}
+
+/* Element Plus 主题色微调 */
+.el-button--primary {
+  --el-button-bg-color: var(--primary);
+  --el-button-border-color: var(--primary);
+  --el-button-hover-bg-color: var(--primary-dark);
+  --el-button-hover-border-color: var(--primary-dark);
+}
+
+/* 全局滚动条：与暖色主题一致 */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: #fdf1e0;
+  border-radius: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: #ffc98a;
+  border-radius: 8px;
+  border: 2px solid #fdf1e0;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--primary);
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #ffc98a #fdf1e0;
+}

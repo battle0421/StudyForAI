@@ -1,0 +1,68 @@
+spring:
+  application:
+    name: studyAI
+  datasource:
+    url: ${MYSQL_URL:jdbc:mysql://localhost:3306/study_ai?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true}
+    username: ${MYSQL_USERNAME:root}
+    password: ${MYSQL_PASSWORD:hjh421678}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      database: ${REDIS_DATABASE:0}
+      timeout: 3s
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:schema.sql
+
+server:
+  port: 8080
+  servlet:
+    multipart:
+      max-file-size: 5MB
+      max-request-size: 15MB
+
+studyai:
+  ai:
+    # 默认提供商，前端也可在请求中通过 provider 参数切换
+    default-provider: bailian
+    providers:
+      # 阿里百炼（DeepSeek），API Key 通过环境变量 BAILIAN_API_KEY 注入
+      bailian:
+        # 默认使用兼容地址；如不可用，设置 BAILIAN_BASE_URL=https://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+        base-url: ${BAILIAN_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+        api-key: ${BAILIAN_API_KEY:sk-5376f7a75c2e4f7ea983443538083204}
+        model: qwen4-max
+        # 作业图片批改使用独立的视觉模型，可通过环境变量覆盖
+        vision-model: ${BAILIAN_VISION_MODEL:qwen3-vl-plus}
+        # 百炼 DeepSeek 使用 enable_search 协议开启联网搜索
+        web-search-enabled: true
+        web-search-protocol: bailian
+      # DeepSeek，通过环境变量 DEEPSEEK_API_KEY 注入密钥
+      deepseek:
+        base-url: https://api.deepseek.com
+        api-key: ${DEEPSEEK_API_KEY:}
+        model: deepseek-flash
+        # 知识树生成时启用 DeepSeek 原生联网搜索（deepseek_web_search）
+        web-search-enabled: true
+        web-search-protocol: deepseek
+      # 本地 Ollama（OpenAI 兼容），无需真实 Key，占位即可
+      ollama:
+        base-url: http://localhost:11434/v1
+        api-key: ${OLLAMA_API_KEY:ollama}
+        model: qwen2.5:7b
+        # 如需使用本地视觉模型，设置 OLLAMA_VISION_MODEL（例如 qwen-vl 系列已拉取的模型）
+        vision-model: ${OLLAMA_VISION_MODEL:}
+  knowledge-tree:
+    redis-key-prefix: "studyai:knowledge-tree:"
+    redis-ttl: 30d
+  auth:
+    # JWT 签名密钥，生产环境请通过环境变量覆盖
+    jwt-secret: ${STUDYAI_JWT_SECRET:studyai-dev-jwt-secret-change-in-prod}
+    # Token 有效期，默认 7 天
+    token-ttl: ${STUDYAI_TOKEN_TTL:7d}
+    # 首次启动时自动创建的默认管理员账号
+    admin-username: ${STUDYAI_ADMIN_USERNAME:admin}
+    admin-password: ${STUDYAI_ADMIN_PASSWORD:admin123}

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>4.2.1</version>
+        <relativePath/> <!-- lookup parent from repository -->
+    </parent>
+    <groupId>org.qwen</groupId>
+    <artifactId>studyai-parent</artifactId>
+    <version>0.0.1-SNAPSHOT</version>
+    <packaging>pom</packaging>
+    <name>studyAI</name>
+    <description>AI 辅助孩子学习 - 前后端分离父工程</description>
+
+    <modules>
+        <module>backend</module>
+        <!-- frontend 为独立的 Vue 工程，使用 npm 构建，不参与 Maven 编译 -->
+    </modules>
+
+    <properties>
+        <java.version>17</java.version>
+    </properties>
+</project>

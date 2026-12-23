@@ -1,0 +1,113 @@
+CREATE TABLE IF NOT EXISTS knowledge_tree (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    student_id BIGINT NOT NULL DEFAULT 0,
+    region VARCHAR(64) NOT NULL,
+    city VARCHAR(64) NOT NULL DEFAULT '不限',
+    grade VARCHAR(64) NOT NULL,
+    semester VARCHAR(64) NOT NULL,
+    subject VARCHAR(64) NOT NULL,
+    edition VARCHAR(64) NOT NULL,
+    year VARCHAR(64) NOT NULL,
+    provider VARCHAR(64),
+    model VARCHAR(128),
+    content LONGTEXT NOT NULL,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    -- 每个学生一个学期的一门学科只保留一棵知识树
+    CONSTRAINT uk_knowledge_tree_student UNIQUE (student_id, grade, semester, subject)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 用户账号表：管理员与学生的账号
+CREATE TABLE IF NOT EXISTS app_user (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    username VARCHAR(64) NOT NULL,
+    password_hash VARCHAR(255) NOT NULL,
+    role VARCHAR(16) NOT NULL DEFAULT 'STUDENT',
+    display_name VARCHAR(64) NOT NULL DEFAULT '',
+    grade VARCHAR(32) NOT NULL DEFAULT '',
+    region VARCHAR(32) NOT NULL DEFAULT '',
+    city VARCHAR(32) NOT NULL DEFAULT '',
+    enabled TINYINT(1) NOT NULL DEFAULT 1,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    CONSTRAINT uk_app_user_username UNIQUE (username)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ============ 兼容已有 knowledge_tree 表的迁移 ============
+
+-- 补充 city 列（早期六维版本无此列）
+SET @knowledge_tree_city_sql = (
+    SELECT IF(
+        EXISTS(
+            SELECT 1 FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME = 'knowledge_tree'
+              AND COLUMN_NAME = 'city'
+        ),
+        'SELECT 1',
+        'ALTER TABLE knowledge_tree ADD COLUMN city VARCHAR(64) NOT NULL DEFAULT ''不限'' AFTER region'
+    )
+);
+PREPARE knowledge_tree_city_stmt FROM @knowledge_tree_city_sql;
+EXECUTE knowledge_tree_city_stmt;
+DEALLOCATE PREPARE knowledge_tree_city_stmt;
+
+-- 补充 student_id 列（按学生隔离前的旧表无此列）
+SET @knowledge_tree_student_col_sql = (
+    SELECT IF(
+        EXISTS(
+            SELECT 1 FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME = 'knowledge_tree'
+              AND COLUMN_NAME = 'student_id'
+        ),
+        'SELECT 1',
+        'ALTER TABLE knowledge_tree ADD COLUMN student_id BIGINT NOT NULL DEFAULT 0 AFTER id'
+    )
+);
+PREPARE knowledge_tree_student_col_stmt FROM @knowledge_tree_student_col_sql;
+EXECUTE knowledge_tree_student_col_stmt;
+DEALLOCATE PREPARE knowledge_tree_student_col_stmt;
+
+-- 历史重复数据清理：同一学生、年级、学期、学科只保留 id 最大（最新）的一条
+DELETE FROM knowledge_tree
+WHERE id NOT IN (
+    SELECT keep_id FROM (
+        SELECT MAX(id) AS keep_id
+        FROM knowledge_tree
+        GROUP BY student_id, grade, semester, subject
+    ) knowledge_tree_keep
+);
+
+-- 删除旧的多维唯一索引（七维 / 八维版本）
+SET @knowledge_tree_drop_old_index_sql = (
+    SELECT IF(
+        EXISTS(
+            SELECT 1 FROM information_schema.STATISTICS
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME = 'knowledge_tree'
+              AND INDEX_NAME = 'uk_knowledge_tree_dimensions'
+        ),
+        'ALTER TABLE knowledge_tree DROP INDEX uk_knowledge_tree_dimensions',
+        'SELECT 1'
+    )
+);
+PREPARE knowledge_tree_drop_old_index_stmt FROM @knowledge_tree_drop_old_index_sql;
+EXECUTE knowledge_tree_drop_old_index_stmt;
+DEALLOCATE PREPARE knowledge_tree_drop_old_index_stmt;
+
+-- 创建四维唯一索引（学生 + 年级 + 学期 + 学科）
+SET @knowledge_tree_add_student_index_sql = (
+    SELECT IF(
+        EXISTS(
+            SELECT 1 FROM information_schema.STATISTICS
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME = 'knowledge_tree'
+              AND INDEX_NAME = 'uk_knowledge_tree_student'
+        ),
+        'SELECT 1',
+        'ALTER TABLE knowledge_tree ADD CONSTRAINT uk_knowledge_tree_student UNIQUE (student_id, grade, semester, subject)'
+    )
+);
+PREPARE knowledge_tree_add_student_index_stmt FROM @knowledge_tree_add_student_index_sql;
+EXECUTE knowledge_tree_add_student_index_stmt;
+DEALLOCATE PREPARE knowledge_tree_add_student_index_stmt;
