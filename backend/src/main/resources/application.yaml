@@ -33,7 +33,7 @@ studyai:
       bailian:
         # 默认使用兼容地址；如不可用，设置 BAILIAN_BASE_URL=https://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
         base-url: ${BAILIAN_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
-        api-key: ${BAILIAN_API_KEY:sk-5376f7a75c2e4f7ea983443538083204}
+        api-key: ${BAILIAN_API_KEY:}
         model: qwen4-max
         # 作业图片批改使用独立的视觉模型，可通过环境变量覆盖
         vision-model: ${BAILIAN_VISION_MODEL:qwen3-vl-plus}
