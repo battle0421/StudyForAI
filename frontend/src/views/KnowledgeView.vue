@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import KnowledgeTree from '../components/KnowledgeTree.vue'
 import KnowledgeDetailPanel from '../components/KnowledgeDetailPanel.vue'
@@ -9,6 +9,7 @@ import { authState } from '../store/auth'
 import { regions, citiesOf, grades, semesters, years, subjectsOf, editionsOf, recommendedEdition } from '../data/curriculum'
 
 const router = useRouter()
+const route = useRoute()
 // 教材选择按学生独立记忆（知识树数据后端按学生隔离）
 const STORAGE_KEY = `studyai.knowledge.selection.${authState.user?.id ?? 'guest'}`
 const SPLITTER_KEY = 'studyai.knowledge.treeWidthPercent'
@@ -47,15 +48,46 @@ watch(editionOptions, (list) => {
   if (!list.includes(edition.value)) edition.value = list[0]
 })
 
-onMounted(() => {
+onMounted(async () => {
   if (!cityOptions.value.includes(city.value)) city.value = cityOptions.value[0]
   if (!subjectOptions.value.includes(subject.value)) subject.value = subjectOptions.value[0]
   if (!editionOptions.value.includes(edition.value)) {
     edition.value = recommendedEdition(region.value, grade.value, subject.value)
   }
+  // 从批改页跳转过来：按查询参数切换教材维度并定位到具体知识点
+  const q = route.query
+  let jump = null
+  if (q.c !== undefined && q.s !== undefined && q.p !== undefined) {
+    jumping.value = true
+    if (q.grade) grade.value = String(q.grade)
+    if (q.semester) semester.value = String(q.semester)
+    if (q.subject) subject.value = String(q.subject)
+    jump = { c: Number(q.c), s: Number(q.s), p: Number(q.p), name: q.name ? String(q.name) : '' }
+  }
   // 进入页面自动恢复该学生已生成的知识树（Redis 优先、MySQL 兜底，不调 AI）
-  loadExistingTree()
+  await loadExistingTree()
+  if (jump) {
+    focusJumpPoint(jump)
+    jumping.value = false
+  }
 })
+
+// 跳转定位中：暂停维度切换触发的自动查询，避免重复请求
+const jumping = ref(false)
+
+function focusJumpPoint({ c, s, p, name }) {
+  if (!tree.value) return
+  const point = tree.value.chapters?.[c]?.sections?.[s]?.points?.[p]
+  if (!point) {
+    ElMessage.info('知识树已更新，该知识点位置失效，请重新生成后再试')
+    return
+  }
+  // 借用搜索命中逻辑自动展开目标节点的祖先链
+  search.value = name || point.name || ''
+  openPoint({ id: `c${c}s${s}p${p}`, chapterIndex: c, sectionIndex: s, pointIndex: p, name: point.name })
+  nextTick(() => treeRef.value?.focusNode(`c${c}s${s}p${p}`))
+  ElMessage.success(`已定位到知识点「${point.name}」🎯`)
+}
 
 // ---------- 查询已有知识树（不调 AI） ----------
 const looking = ref(false)
@@ -98,7 +130,7 @@ let autoLookupTimer = null
 watch([grade, semester, subject], () => {
   clearTimeout(autoLookupTimer)
   autoLookupTimer = setTimeout(() => {
-    if (state.value === 'loading' || looking.value) return
+    if (state.value === 'loading' || looking.value || jumping.value) return
     // 先清空当前展示，避免残留其他学科/学期的旧树
     tree.value = null
     clearSelection()
@@ -267,17 +299,6 @@ function showDetailOnNarrowScreen() {
 
 function chapterHue(index) {
   return treeRef.value?.chapterHue?.(index) || '#f0821e'
-}
-
-function openChapter(chapter) {
-  const index = chapter.chapterIndex ?? (tree.value?.chapters || []).findIndex((item) => item.title === chapter.title)
-  if (index < 0) return
-  selectedChapterIndex.value = index
-  selectedSectionIndex.value = 0
-  selectedPointKey.value = null
-  selectedNodeId.value = chapter.id || `c${index}`
-  selectedChapterHue.value = chapter.hue || chapterHue(index)
-  showDetailOnNarrowScreen()
 }
 
 function openSection(section) {
@@ -482,11 +503,11 @@ onBeforeUnmount(() => {
       <p>选好地区、城市、年级、学期、学科、教材版本和年份，AI 老师会按该年份现行教材梳理出每一章、每一节的详细知识点。</p>
       <div class="legend">
         <span class="lg root">📘 教材</span><span class="arrow">→</span>
-        <span class="lg chapter">章 / 单元</span><span class="arrow">→</span>
-        <span class="lg section">小节</span><span class="arrow">→</span>
+        <span class="lg chapter">章</span><span class="arrow">→</span>
+        <span class="lg section">单元</span><span class="arrow">→</span>
         <span class="lg point">知识点（讲解 · 要点 · 例题 · 易错）</span>
       </div>
-      <p class="tip">点击左侧节点，在右侧查看单元、小节和知识点详情。</p>
+      <p class="tip">点击章逐层展开单元与知识点，点击单元在右侧查看学习详情。</p>
     </div>
 
     <!-- 生成中 -->
@@ -522,9 +543,9 @@ onBeforeUnmount(() => {
         <div class="tree-toolbar">
           <div class="stats">
             <el-tag effect="plain" type="warning" size="small">{{ stats.chapters }} 章</el-tag>
-            <el-tag effect="plain" type="primary" size="small">{{ stats.sections }} 小节</el-tag>
+            <el-tag effect="plain" type="primary" size="small">{{ stats.sections }} 单元</el-tag>
             <el-tag effect="plain" type="success" size="small">{{ stats.points }} 知识点</el-tag>
-            <el-tag v-if="meta.cached" effect="dark" type="info" size="small">⚡ 缓存</el-tag>
+            <el-tag v-if="meta.cached" effect="dark" type="info" size="small">🔥 缓存</el-tag>
           </div>
 
           <div class="search-box">
@@ -532,7 +553,7 @@ onBeforeUnmount(() => {
               v-model="search"
               placeholder="搜索知识点…"
               clearable
-              style="width: 200px"
+              style="width: 220px"
               @keydown.enter.prevent="jumpMatch(1)"
             >
               <template #prefix>🔍</template>
@@ -545,19 +566,16 @@ onBeforeUnmount(() => {
               </el-button-group>
             </template>
           </div>
-
-          <div class="actions">
-            <el-button size="small" round @click="treeRef?.expandAll()">全部展开</el-button>
-            <el-button size="small" round @click="treeRef?.expandSections()">展开到小节</el-button>
-            <el-button size="small" round @click="treeRef?.collapseAll()">收起</el-button>
-            <el-button size="small" round @click="exportJson">📦 导出</el-button>
-            <el-button size="small" round type="warning" plain :loading="state === 'loading'" @click="generate(true)">
-              🔄 重新生成
-            </el-button>
-          </div>
         </div>
 
-        <div v-if="tree.overview" class="overview">📖 {{ tree.overview }}</div>
+        <div class="tree-actions">
+          <el-button size="small" round @click="treeRef?.expandAll()">全部展开</el-button>
+          <el-button size="small" round @click="treeRef?.collapseAll()">全部收起</el-button>
+          <el-button size="small" round @click="exportJson">📦 导出</el-button>
+          <el-button size="small" round type="warning" plain :loading="state === 'loading'" @click="generate(true)">
+            🔄 重新生成
+          </el-button>
+        </div>
 
         <KnowledgeTree
           ref="treeRef"
@@ -565,7 +583,6 @@ onBeforeUnmount(() => {
           :match-ids="matchIds"
           :selected-id="selectedNodeId"
           @select-point="openPoint"
-          @select-chapter="openChapter"
           @select-section="openSection"
         />
       </section>
@@ -759,12 +776,10 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 7px 12px;
-  border-bottom: 1px dashed #ffe3c2;
+  padding: 9px 14px 4px;
 }
 .stats,
-.search-box,
-.actions {
+.search-box {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -772,10 +787,15 @@ onBeforeUnmount(() => {
 .search-box {
   gap: 8px;
 }
-.actions {
+.tree-actions {
+  display: flex;
+  align-items: center;
   flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 14px 10px;
+  border-bottom: 1px dashed #ffe3c2;
 }
-.actions .el-button {
+.tree-actions .el-button {
   margin-left: 0 !important;
 }
 .match-count {
@@ -783,18 +803,6 @@ onBeforeUnmount(() => {
   color: #a08c72;
   min-width: 36px;
   text-align: center;
-}
-.overview {
-  flex: 0 0 auto;
-  font-size: 11px;
-  color: #9b8871;
-  line-height: 1.4;
-  padding: 4px 12px;
-  background: #fffaf2;
-  border-bottom: 1px dashed #ffe3c2;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .workspace-resizer {
   flex: 0 0 10px;
@@ -873,7 +881,7 @@ onBeforeUnmount(() => {
   .search-box .el-input {
     width: 100% !important;
   }
-  .actions {
+  .tree-actions {
     width: 100%;
   }
 }

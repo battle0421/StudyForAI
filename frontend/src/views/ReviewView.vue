@@ -1,109 +1,105 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { fetchProviders } from '../api/ai'
-import { reviewHomework } from '../api/review'
+import { reviewHomework, fetchReviewHistory, fetchReviewDetail } from '../api/review'
 
+const router = useRouter()
 const providers = ref([])
 const provider = ref('')
 const providersLoading = ref(false)
 const providerError = ref('')
 const subject = ref('数学')
 const grade = ref('四年级')
+const semester = ref('上学期')
 const note = ref('')
 const files = ref([])
-const result = ref('')
 const resultProvider = ref('')
 const currentPage = ref(0)
 
-/** 将 AI 返回的文本解析为结构化卡片数据 */
+// 结构化批改结果：{ linked, summary, items, weakPoints, rightCount, wrongCount, unclearCount }
+const review = ref(null)
+const history = ref([])
+const historyLoading = ref(false)
+
+const STATUS_TEXT = { RIGHT: '✓ 正确', WRONG: '✗ 错误', UNCLEAR: '? 无法辨认' }
+
+/** 把结构化题目列表映射为翻页卡片 */
 const parsedPages = computed(() => {
-  if (!result.value) return []
-  const text = result.value
-  const pages = []
-
-  // 提取各段
-  const resultSection = extractSection(text, '【批改结果】', ['【学习建议】'])
-  const adviceSection = extractSection(text, '【学习建议】', [])
-
-  // 解析批改结果表格行（7 列：题号 | 对错 | 题目 | 学生作答 | 单元章节 | 知识点 | 简要解析）
-  const lines = resultSection.split('\n').filter((l) => {
-    const t = l.trim()
-    return t && !t.startsWith('题号') && !t.startsWith('示例') && !t.startsWith('注意') && t.includes('|')
-  })
-
-  lines.forEach((line) => {
-    const parts = line.split('|').map((p) => p.trim())
-    if (parts.length < 2) return
-
-    let num, status, question, studentAnswer, chapter, knowledge, explain
-    if (parts.length >= 7) {
-      ;[num, status, question, studentAnswer, chapter, knowledge, explain] = parts
-    } else if (parts.length === 6) {
-      // 兼容无题目的 6 列格式
-      ;[num, status, studentAnswer, chapter, knowledge, explain] = parts
-      question = ''
-    } else if (parts.length === 5) {
-      ;[num, status, studentAnswer, chapter, knowledge] = parts
-      question = ''
-      explain = ''
-    } else if (parts.length === 4) {
-      ;[num, status, chapter, knowledge] = parts
-      question = ''
-      studentAnswer = ''
-      explain = ''
-    } else {
-      ;[num, status] = parts
-      question = ''
-      studentAnswer = ''
-      chapter = ''
-      knowledge = ''
-      explain = ''
-    }
-
-    const isCorrect = status.includes('✓') || status.includes('正确')
-    const isWrong = status.includes('✗') || status.includes('错误')
-    const isUnknown = status.includes('?') || status.includes('无法辨认')
-
-    pages.push({
-      type: 'question',
-      num,
-      status,
-      isCorrect,
-      isWrong,
-      isUnknown,
-      question: question || '',
-      studentAnswer: studentAnswer || '',
-      chapter: chapter || '',
-      knowledge: knowledge || '',
-      explain: explain || ''
-    })
-  })
-
-  // 学习建议作为最后一页
-  if (adviceSection.trim()) {
-    pages.push({ type: 'advice', content: adviceSection.trim() })
+  if (!review.value) return []
+  const pages = (review.value.items || []).map((item) => ({
+    type: 'question',
+    num: `第 ${item.seq} 题`,
+    status: STATUS_TEXT[item.result] || item.result,
+    isCorrect: item.result === 'RIGHT',
+    isWrong: item.result === 'WRONG',
+    isUnknown: item.result === 'UNCLEAR',
+    question: item.question || '',
+    studentAnswer: item.studentAnswer || '',
+    chapter: item.chapter || '',
+    knowledge: item.knowledge || '',
+    points: item.points || [],
+    explain: item.explanation || ''
+  }))
+  if (review.value.summary) {
+    pages.push({ type: 'advice', content: review.value.summary })
   }
-
-  // 如果没有解析出任何页，整体作为单页展示
   if (!pages.length) {
-    pages.push({ type: 'raw', content: text })
+    pages.push({ type: 'raw', content: 'AI 没有返回逐题结果，请重新批改' })
   }
   return pages
 })
 
 const totalPages = computed(() => parsedPages.value.length)
 const currentCard = computed(() => parsedPages.value[currentPage.value] || null)
+const questionCount = computed(() => parsedPages.value.filter((p) => p.type === 'question').length)
 
-function extractSection(fullText, startMarker, endMarkers) {
-  const startIdx = fullText.indexOf(startMarker)
-  if (startIdx < 0) return ''
-  let endIdx = fullText.length
-  for (const m of endMarkers) {
-    const idx = fullText.indexOf(m, startIdx + startMarker.length)
-    if (idx > 0 && idx < endIdx) endIdx = idx
+/** 点击知识点标签 → 跳知识树页自动定位展开 */
+function jumpToPoint(point) {
+  router.push({
+    path: '/knowledge',
+    query: {
+      grade: grade.value,
+      semester: semester.value,
+      subject: subject.value,
+      c: point.chapterIndex,
+      s: point.sectionIndex,
+      p: point.pointIndex,
+      name: point.name
+    }
+  })
+}
+
+async function loadHistory() {
+  historyLoading.value = true
+  try {
+    history.value = await fetchReviewHistory()
+  } catch {
+    /* 历史加载失败不打扰批改主流程 */
+  } finally {
+    historyLoading.value = false
   }
-  return fullText.slice(startIdx + startMarker.length, endIdx).trim()
+}
+
+/** 从历史记录回填展示一次批改详情 */
+async function openHistory(id) {
+  if (!id) return
+  loading.value = true
+  errorMessage.value = ''
+  try {
+    applyReview(await fetchReviewDetail(id))
+  } catch (e) {
+    ElMessage.error('加载批改记录失败：' + e.message)
+  } finally {
+    loading.value = false
+  }
+}
+
+function applyReview(data) {
+  review.value = data
+  resultProvider.value = data.provider || ''
+  currentPage.value = 0
 }
 
 function prevPage() {
@@ -147,7 +143,10 @@ async function loadProviders(showMessage = false) {
   }
 }
 
-onMounted(() => loadProviders())
+onMounted(() => {
+  loadProviders()
+  loadHistory()
+})
 
 onBeforeUnmount(() => {
   files.value.forEach((item) => URL.revokeObjectURL(item.url))
@@ -205,7 +204,7 @@ function removeFile(id) {
 function reset() {
   files.value.forEach((item) => URL.revokeObjectURL(item.url))
   files.value = []
-  result.value = ''
+  review.value = null
   resultProvider.value = ''
   currentPage.value = 0
   errorMessage.value = ''
@@ -225,7 +224,7 @@ async function submit() {
 
   loading.value = true
   errorMessage.value = ''
-  result.value = ''
+  review.value = null
   uploadProgress.value = 0
   try {
     const data = await reviewHomework({
@@ -233,15 +232,15 @@ async function submit() {
       images: files.value.map((item) => item.file),
       subject: subject.value,
       grade: grade.value,
+      semester: semester.value,
       note: note.value
     }, {
       onUploadProgress: (event) => {
         uploadProgress.value = event.total ? Math.round((event.loaded / event.total) * 100) : 0
       }
     })
-    result.value = data.result
-    resultProvider.value = data.provider
-    currentPage.value = 0
+    applyReview(data)
+    loadHistory()
   } catch (e) {
     errorMessage.value = e.message
   } finally {
@@ -339,6 +338,13 @@ async function submit() {
               />
             </el-select>
           </label>
+          <label class="field">
+            <span>学期</span>
+            <el-select v-model="semester" :disabled="loading">
+              <el-option label="上学期" value="上学期" />
+              <el-option label="下学期" value="下学期" />
+            </el-select>
+          </label>
         </div>
 
         <label class="field note-field">
@@ -379,7 +385,26 @@ async function submit() {
       <section class="panel result-panel">
         <div class="panel-title">
           <h3>批改结果</h3>
-          <span v-if="resultProvider">{{ resultProvider }}</span>
+          <div class="result-title-side">
+            <el-select
+              v-if="history.length"
+              class="history-select"
+              placeholder="📜 最近批改"
+              size="small"
+              clearable
+              :loading="historyLoading"
+              :disabled="loading"
+              @change="openHistory"
+            >
+              <el-option
+                v-for="item in history"
+                :key="item.id"
+                :label="`${item.createdAt} · ${item.subject || '未分类'} ${item.grade || ''}（✓${item.rightCount} ✗${item.wrongCount}）`"
+                :value="item.id"
+              />
+            </el-select>
+            <span v-if="resultProvider">{{ resultProvider }}</span>
+          </div>
         </div>
 
         <div v-if="loading" class="state-box loading-state">
@@ -395,12 +420,28 @@ async function submit() {
           <el-button type="primary" plain @click="submit">重新批改</el-button>
         </div>
 
-        <div v-else-if="result" class="paged-result">
-          <!-- 顶部概要条 -->
-          <div v-if="totalPages > 1" class="result-summary-bar">
-            共 {{ parsedPages.filter(p => p.type === 'question').length }} 题，
-            ✓ {{ parsedPages.filter(p => p.isCorrect).length }} 正确，
-            ✗ {{ parsedPages.filter(p => p.isWrong).length }} 错误
+        <div v-else-if="review" class="paged-result">
+          <!-- 顶部概要条 + 薄弱知识点 -->
+          <div class="result-summary-bar">
+            共 {{ questionCount }} 题：
+            ✓ {{ review.rightCount }} 正确，
+            ✗ {{ review.wrongCount }} 错误，
+            ? {{ review.unclearCount }} 无法辨认
+            <span v-if="!review.linked" class="unlink-tip">（该学科还未生成知识树，知识点为 AI 自由标注）</span>
+          </div>
+          <div v-if="review.weakPoints?.length" class="weak-bar">
+            <span class="weak-label">📌 本次薄弱知识点</span>
+            <el-tag
+              v-for="weak in review.weakPoints"
+              :key="weak.nodeId"
+              type="danger"
+              effect="light"
+              round
+              class="kp-tag"
+              @click="jumpToPoint(weak)"
+            >
+              {{ weak.name }} × {{ weak.wrongCount }}
+            </el-tag>
           </div>
 
           <!-- 卡片区域 -->
@@ -419,9 +460,24 @@ async function submit() {
                   <div v-if="currentCard.question" class="card-question">
                     <p>{{ currentCard.question }}</p>
                   </div>
-                  <div v-if="currentCard.chapter || currentCard.knowledge" class="card-meta">
-                    <span v-if="currentCard.chapter" class="meta-item">📖 {{ currentCard.chapter }}</span>
-                    <span v-if="currentCard.knowledge" class="meta-item">💡 {{ currentCard.knowledge }}</span>
+                  <div v-if="currentCard.chapter || currentCard.knowledge || currentCard.points?.length" class="card-meta">
+                    <span v-if="currentCard.chapter" class="meta-item">📖 {{ currentCard.chapter }}{{ currentCard.section ? ' · ' + currentCard.section : '' }}</span>
+                    <template v-if="currentCard.points?.length">
+                      <el-tag
+                        v-for="point in currentCard.points"
+                        :key="point.nodeId"
+                        size="small"
+                        type="success"
+                        effect="plain"
+                        round
+                        class="kp-tag"
+                        title="点击在知识树中查看这个知识点"
+                        @click="jumpToPoint(point)"
+                      >
+                        💡 {{ point.name }}
+                      </el-tag>
+                    </template>
+                    <span v-else-if="currentCard.knowledge" class="meta-item">💡 {{ currentCard.knowledge }}</span>
                   </div>
                   <div v-if="currentCard.explain" class="card-explain">
                     <h5>解析</h5>
@@ -677,7 +733,7 @@ async function submit() {
 
 .review-options {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, 1fr);
   gap: 12px;
   margin-top: 18px;
 }
@@ -1029,5 +1085,44 @@ async function submit() {
   .review-options {
     grid-template-columns: 1fr;
   }
+}
+
+/* 结构化批改：历史下拉 / 薄弱点 / 知识点标签 */
+.result-title-side {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.history-select {
+  width: 250px;
+}
+.weak-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 1px dashed #f3c1c1;
+  border-radius: 10px;
+  background: #fff7f7;
+}
+.weak-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #b45555;
+}
+.kp-tag {
+  cursor: pointer;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+.kp-tag:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 3px 8px rgba(31, 160, 106, 0.25);
+}
+.unlink-tip {
+  margin-left: 6px;
+  color: #a08c72;
+  font-size: 12px;
 }
 </style>

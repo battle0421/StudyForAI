@@ -50,6 +50,32 @@ public class KnowledgeTreeRepository {
                 provider, model, content);
     }
 
+    /** 按四维查知识树主键（节点表以 tree_id 关联） */
+    public Long findIdByDimensions(long studentId, String grade, String semester, String subject) {
+        List<Long> ids = jdbcTemplate.query("""
+                SELECT id
+                FROM knowledge_tree
+                WHERE student_id = ? AND grade = ? AND semester = ? AND subject = ?
+                """,
+                (rs, rowNum) -> rs.getLong("id"),
+                studentId, grade, semester, subject);
+        return ids.isEmpty() ? null : ids.get(0);
+    }
+
+    /** 尚未生成节点的历史知识树（启动时自动迁移旧 JSON） */
+    public List<StoredTree> listTreesWithoutNodes() {
+        return jdbcTemplate.query("""
+                SELECT t.id, t.student_id, t.content
+                FROM knowledge_tree t
+                WHERE NOT EXISTS (SELECT 1 FROM knowledge_node n WHERE n.tree_id = t.id)
+                """,
+                (rs, rowNum) -> new StoredTree(rs.getLong("id"), rs.getLong("student_id"), rs.getString("content")));
+    }
+
+    /** 知识树存储行：主键 + 学生 + JSON 内容 */
+    public record StoredTree(long id, long studentId, String content) {
+    }
+
     /** 清空指定学生的全部知识树，返回删除条数 */
     public int deleteByStudent(long studentId) {
         return jdbcTemplate.update("DELETE FROM knowledge_tree WHERE student_id = ?", studentId);

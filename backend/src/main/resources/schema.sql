@@ -32,6 +32,68 @@ CREATE TABLE IF NOT EXISTS app_user (
     CONSTRAINT uk_app_user_username UNIQUE (username)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- 知识树节点表：章/节/知识点统一层级模型，每个节点有全局稳定 ID 供批改结果关联
+CREATE TABLE IF NOT EXISTS knowledge_node (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    tree_id BIGINT NOT NULL,
+    student_id BIGINT NOT NULL,
+    parent_id BIGINT NULL,
+    node_type VARCHAR(16) NOT NULL,
+    title VARCHAR(255) NOT NULL DEFAULT '',
+    sort INT NOT NULL DEFAULT 0,
+    payload JSON NULL,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    KEY idx_knowledge_node_tree (tree_id),
+    KEY idx_knowledge_node_student (student_id, node_type)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 作业批改主表：一次批改（1~3 张图片）一条记录
+CREATE TABLE IF NOT EXISTS homework_review (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    student_id BIGINT NOT NULL,
+    provider VARCHAR(64),
+    subject VARCHAR(64) NOT NULL DEFAULT '',
+    grade VARCHAR(32) NOT NULL DEFAULT '',
+    semester VARCHAR(32) NOT NULL DEFAULT '',
+    note VARCHAR(500),
+    linked TINYINT(1) NOT NULL DEFAULT 0,
+    summary TEXT,
+    image_count INT NOT NULL DEFAULT 1,
+    right_count INT NOT NULL DEFAULT 0,
+    wrong_count INT NOT NULL DEFAULT 0,
+    unclear_count INT NOT NULL DEFAULT 0,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    KEY idx_homework_review_student (student_id, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 批改题目明细：单元/小节/知识点名称做快照，知识树被覆盖后历史仍可展示
+CREATE TABLE IF NOT EXISTS homework_review_item (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    review_id BIGINT NOT NULL,
+    seq INT NOT NULL,
+    result VARCHAR(16) NOT NULL,
+    question TEXT,
+    student_answer VARCHAR(500) DEFAULT '',
+    chapter_name VARCHAR(255) DEFAULT '',
+    section_name VARCHAR(255) DEFAULT '',
+    knowledge_names VARCHAR(500) DEFAULT '',
+    explanation TEXT,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    KEY idx_review_item_review (review_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 批改题目 ↔ 知识树节点 多对多关联
+CREATE TABLE IF NOT EXISTS review_item_node (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    review_id BIGINT NOT NULL,
+    item_id BIGINT NOT NULL,
+    node_id BIGINT NOT NULL,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    CONSTRAINT uk_review_item_node UNIQUE (item_id, node_id),
+    KEY idx_review_item_node_review (review_id),
+    KEY idx_review_item_node_node (node_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- ============ 兼容已有 knowledge_tree 表的迁移 ============
 
 -- 补充 city 列（早期六维版本无此列）

@@ -1,19 +1,34 @@
 package org.qwen.studyai.service;
 
 import lombok.RequiredArgsConstructor;
-import org.qwen.studyai.dto.ImageContent;
+import lombok.extern.slf4j.Slf4j;
 import org.qwen.studyai.dto.HomeworkReviewResponse;
+import org.qwen.studyai.dto.ImageContent;
+import org.qwen.studyai.dto.PointRefView;
+import org.qwen.studyai.dto.ReviewItemView;
+import org.qwen.studyai.dto.WeakPointView;
+import org.qwen.studyai.repository.HomeworkReviewRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 import org.springframework.web.multipart.MultipartFile;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
-/** 作业图片批改服务：校验图片、组装提示词并调用视觉模型。 */
+/**
+ * 作业图片批改服务：校验图片、把学生知识树的知识点清单注入视觉模型提示词，
+ * 要求模型输出结构化 JSON 逐题结果，解析校验后落库（批改记录 + 题目明细 + 知识点节点关联）。
+ * 学生该学科尚无知识树时退化为 AI 自由文本标注章节知识点，流程不阻断。
+ */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class HomeworkReviewService {
@@ -21,70 +36,262 @@ public class HomeworkReviewService {
     private static final int MAX_IMAGES = 3;
     private static final long MAX_FILE_SIZE = 5 * 1024 * 1024;
     private static final long MAX_REQUEST_SIZE = 10 * 1024 * 1024;
+    /** 知识点过多时提示词降级为「单元 > 知识点」两级，控制注入体积 */
+    private static final int TWO_LEVEL_THRESHOLD = 220;
 
-    private static final String SYSTEM_PROMPT = """
-            你是一位经验丰富的小学作业批改老师。请仔细阅读学生上传的作业图片，逐题完成批改。
-
+    private static final String JSON_SYSTEM_PROMPT = """
+            你是一位经验丰富的小学作业批改老师，请仔细阅读学生上传的作业图片，逐题完成批改。
             工作流程（必须严格遵守）：
             第一步：仔细观察图片，逐字转录每道题的题目内容（包括选项、填空等）。
             第二步：识别学生在每道题上的实际作答（选项字母、填写的单词、算式结果等）。
             第三步：自己先判断正确答案，再与学生作答对比。
-
-            输出原则：
-            1. 每道题必须写出“题目”和“学生作答”两列，不能省略或笼统带过。
-            2. 判断结果用"✓正确"/"✗错误"/"?无法辨认"标注。
-            3. 每题给一句简要解析，说明为什么对或为什么错，核心思路即可。
-            4. 标注该题对应的教材单元和章节，以及涉及的具体知识点。
-            5. 图片模糊、被遮挡或无法辨认的内容要明确说明，绝对不要编造题目或答案。
-            6. 如果看不清学生写的什么，就写"?无法辨认"，不要猜测。
-            7. 使用简洁清晰的纯文本，不要使用 Markdown 符号、表格或代码块。
-            8. 最后给出2-3句整体学习建议，语气正面、鼓励为主。
+            你只输出严格合法的 JSON：不输出任何解释、前后缀文字或 Markdown 代码块，
+            字符串内不要出现未转义的引号与换行。
             """;
 
     private final AiChatService chatService;
     private final AiProviderManager providerManager;
+    private final KnowledgeNodeService knowledgeNodeService;
+    private final HomeworkReviewRepository reviewRepository;
+    private final ObjectMapper objectMapper;
+
+    /** 解析结果：整体建议 + 逐题结构化明细（points 已通过清单校验） */
+    record ParsedReview(String summary, List<ReviewItemView> items) {
+    }
 
     public HomeworkReviewResponse review(MultipartFile[] images, String provider, String subject,
-                                         String grade, String note) {
+                                         String grade, String semester, String note, long studentId) {
         List<ImageContent> imageContents = validateAndConvert(images);
         validateText("年级", grade, 20);
+        validateText("学期", semester, 20);
         validateText("学科", subject, 30);
         validateText("批改要求", note, 500);
 
-        String prompt = """
-                请批改下面上传的作业图片，共 %d 页。
-                年级：%s
-                学科：%s
-                其他要求：%s
+        String providerName = providerManager.resolveName(provider);
+        List<KnowledgeNodeService.PointRef> points =
+                knowledgeNodeService.listPoints(studentId, grade, semester, subject);
+        boolean linked = !points.isEmpty();
+        log.info("作业批改：studentId={}, subject={}, grade={}, semester={}, 知识点清单={} 个",
+                studentId, subject, grade, semester, points.size());
 
-                严格按以下格式逐题输出，每道题占一行，用竖线分隔各列：
-
-                【批改结果】
-                题号 | 对错 | 题目 | 学生作答 | 单元·章节 | 知识点 | 简要解析
-
-                示例：
-                1 | ✓正确 | What time is it? ___ 7 o'clock. (A.it's B.is C.it) | B | Unit 2·What time is it | 时间问答 | 答对了，"It's 7 o'clock"对应图示
-                2 | ✗错误 | I ___ up at 6:30 every day. (A.get B.gets C.getting) | A | Unit 2·What time is it | 动词形式 | 正确应为B，主语I用get，但此处考查第三人称单数
-                3 | ?无法辨认 | What do you wear when it's cold? | - | Unit 3·Weather | 天气词汇 | 图片该区域模糊，无法看清作答
-
-                注意：
-                - "题目"列写出识别到的题干（可缩写，保留关键信息即可）
-                - "学生作答"列必须写出学生实际填写/选择的内容（选项字母、单词、数字等）
-                - "简要解析"用1句话说明对错依据或核心思路
-                - 每道题都要有解析，不仅仅是错题
-
-                【学习建议】
-                2-3句，指出薄弱知识点，给出针对性练习方向，最后鼓励一句。
-                """.formatted(imageContents.size(),
-                displayValue(grade, "未指定"),
-                displayValue(subject, "未指定"),
-                displayValue(note, "无"));
-
-        String result = chatService.chatWithImages(provider, SYSTEM_PROMPT, prompt, imageContents);
-        if (!StringUtils.hasText(result)) {
+        String prompt = buildPrompt(imageContents.size(), grade, semester, subject, note, points);
+        String reply = chatService.chatWithImages(providerName, JSON_SYSTEM_PROMPT, prompt, imageContents);
+        if (!StringUtils.hasText(reply)) {
             throw new IllegalStateException("AI 没有返回批改结果，请稍后重试");
         }
-        return new HomeworkReviewResponse(providerManager.resolveName(provider), result.strip());
+        ParsedReview parsed = parseReview(extractJson(reply), points);
+
+        int right = 0;
+        int wrong = 0;
+        int unclear = 0;
+        for (ReviewItemView item : parsed.items()) {
+            switch (item.result()) {
+                case "RIGHT" -> right++;
+                case "WRONG" -> wrong++;
+                default -> unclear++;
+            }
+        }
+        List<WeakPointView> weakPoints = weakPoints(parsed.items());
+
+        Long reviewId = null;
+        try {
+            reviewId = persist(studentId, providerName, subject, grade, semester, note,
+                    linked, parsed, imageContents.size(), right, wrong, unclear);
+        } catch (Exception e) {
+            // 落库失败不影响本次批改结果展示
+            log.error("批改结果落库失败：studentId={}", studentId, e);
+        }
+        return new HomeworkReviewResponse(reviewId, providerName, linked, parsed.summary(),
+                parsed.items(), weakPoints, right, wrong, unclear);
+    }
+
+    /** 历史详情：按存储行 + 当前知识树节点还原可跳转的知识点引用（节点已失效时保留名称快照） */
+    public HomeworkReviewResponse detail(HomeworkReviewRepository.ReviewHeader header,
+                                         List<HomeworkReviewRepository.StoredItem> items,
+                                         Map<Long, List<Long>> itemNodeMap) {
+        Map<Long, KnowledgeNodeService.PointRef> index = new HashMap<>();
+        for (KnowledgeNodeService.PointRef ref : knowledgeNodeService
+                .listPoints(header.studentId(), header.grade(), header.semester(), header.subject())) {
+            index.put(ref.nodeId(), ref);
+        }
+        List<ReviewItemView> views = new ArrayList<>();
+        for (HomeworkReviewRepository.StoredItem item : items) {
+            List<PointRefView> points = new ArrayList<>();
+            for (Long nodeId : itemNodeMap.getOrDefault(item.id(), List.of())) {
+                KnowledgeNodeService.PointRef ref = index.get(nodeId);
+                if (ref != null) {
+                    points.add(toView(ref));
+                }
+            }
+            views.add(new ReviewItemView(item.seq(), item.result(), item.question(), item.studentAnswer(),
+                    item.chapterName(), item.sectionName(), item.knowledgeNames(), points, item.explanation()));
+        }
+        return new HomeworkReviewResponse(header.id(), header.provider(), header.linked(), header.summary(),
+                views, weakPoints(views), header.rightCount(), header.wrongCount(), header.unclearCount());
+    }
+
+    /** 从 AI 返回的 JSON 文本解析逐题结果，pointIds 只保留清单内的合法编号（纯函数，便于测试） */
+    static ParsedReview parseReview(String json, List<KnowledgeNodeService.PointRef> points) {
+        Map<Long, KnowledgeNodeService.PointRef> allowed = new HashMap<>();
+        for (KnowledgeNodeService.PointRef ref : points) {
+            allowed.put(ref.nodeId(), ref);
+        }
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode root;
+        try {
+            root = mapper.readTree(json);
+        } catch (Exception e) {
+            throw new IllegalStateException("AI 返回的批改结果不是有效 JSON，请重试批改", e);
+        }
+        JsonNode items = root.get("items");
+        if (items == null || !items.isArray() || items.isEmpty()) {
+            throw new IllegalStateException("AI 没有返回逐题批改结果，请重试批改");
+        }
+        List<ReviewItemView> parsed = new ArrayList<>();
+        int seq = 0;
+        for (JsonNode item : items) {
+            seq = item.path("seq").asInt(seq + 1);
+            List<PointRefView> refs = new ArrayList<>();
+            JsonNode pointIds = item.path("pointIds");
+            if (pointIds.isArray()) {
+                for (JsonNode idNode : pointIds) {
+                    KnowledgeNodeService.PointRef ref = allowed.get(idNode.asLong(-1));
+                    if (ref != null) {
+                        refs.add(toView(ref));
+                    }
+                }
+            }
+            String knowledge = item.path("knowledge").asString("");
+            if (knowledge.isBlank() && !refs.isEmpty()) {
+                knowledge = refs.stream().map(PointRefView::name).reduce((a, b) -> a + "、" + b).orElse("");
+            }
+            parsed.add(new ReviewItemView(
+                    seq,
+                    normalizeResult(item.path("result").asString("")),
+                    item.path("question").asString(""),
+                    item.path("studentAnswer").asString(""),
+                    refs.isEmpty() ? item.path("chapter").asString("") : refs.get(0).path().split(" > ")[0],
+                    refs.isEmpty() ? item.path("section").asString("") : refs.get(0).path().split(" > ")[1],
+                    knowledge,
+                    refs,
+                    item.path("explanation").asString("")));
+        }
+        return new ParsedReview(root.path("summary").asString(""), parsed);
+    }
+
+    /** 错题涉及的知识点按次数排序，取前 3 个作为本次薄弱点 */
+    static List<WeakPointView> weakPoints(List<ReviewItemView> items) {
+        Map<Long, int[]> counts = new LinkedHashMap<>();
+        Map<Long, PointRefView> refs = new HashMap<>();
+        for (ReviewItemView item : items) {
+            if (!"WRONG".equals(item.result())) {
+                continue;
+            }
+            for (PointRefView point : item.points()) {
+                counts.computeIfAbsent(point.nodeId(), ignored -> new int[1])[0]++;
+                refs.put(point.nodeId(), point);
+            }
+        }
+        return counts.entrySet().stream()
+                .sorted((a, b) -> b.getValue()[0] - a.getValue()[0])
+                .limit(3)
+                .map(entry -> {
+                    PointRefView point = refs.get(entry.getKey());
+                    return new WeakPointView(point.nodeId(), point.name(), point.path(), entry.getValue()[0],
+                            point.chapterIndex(), point.sectionIndex(), point.pointIndex());
+                })
+                .toList();
+    }
+
+    private static PointRefView toView(KnowledgeNodeService.PointRef ref) {
+        return new PointRefView(ref.nodeId(), ref.chapterIndex(), ref.sectionIndex(), ref.pointIndex(),
+                ref.name(), ref.path());
+    }
+
+    /** 兼容模型可能输出的中文/符号标注 */
+    private static String normalizeResult(String raw) {
+        String value = raw == null ? "" : raw.trim().toUpperCase(Locale.ROOT);
+        if (value.contains("RIGHT") || value.contains("✓") || value.contains("正确")) {
+            return "RIGHT";
+        }
+        if (value.contains("WRONG") || value.contains("✗") || value.contains("×") || value.contains("错误")) {
+            return "WRONG";
+        }
+        return "UNCLEAR";
+    }
+
+    private Long persist(long studentId, String provider, String subject, String grade, String semester,
+                         String note, boolean linked, ParsedReview parsed, int imageCount,
+                         int right, int wrong, int unclear) {
+        Long reviewId = reviewRepository.insertReview(studentId, provider, subject, grade, semester,
+                note, linked, parsed.summary(), imageCount, right, wrong, unclear);
+        for (ReviewItemView item : parsed.items()) {
+            List<Long> nodeIds = item.points().stream().map(PointRefView::nodeId).toList();
+            long itemId = reviewRepository.insertItem(reviewId, item.seq(), item.result(), item.question(),
+                    item.studentAnswer(), item.chapter(), item.section(), item.knowledge(), item.explanation());
+            reviewRepository.insertItemNodes(reviewId, itemId, nodeIds);
+        }
+        return reviewId;
+    }
+
+    private String buildPrompt(int pages, String grade, String semester, String subject, String note,
+                               List<KnowledgeNodeService.PointRef> points) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("请批改下面上传的作业图片，共 ").append(pages).append(" 页。\n")
+                .append("年级：").append(displayValue(grade, "未指定"))
+                .append("；学期：").append(displayValue(semester, "未指定"))
+                .append("；学科：").append(displayValue(subject, "未指定")).append("\n")
+                .append("其他要求：").append(displayValue(note, "无")).append("\n");
+
+        boolean linked = !points.isEmpty();
+        if (linked) {
+            sb.append("\n该学生本学期本学科的知识点清单（编号 | 单元 > 小节 > 知识点），判定每道题考查的知识点时只能从下面编号中选择：\n");
+            if (points.size() > TWO_LEVEL_THRESHOLD) {
+                for (KnowledgeNodeService.PointRef ref : points) {
+                    sb.append('[').append(ref.nodeId()).append("] ")
+                            .append(ref.chapter()).append(" > ").append(ref.name()).append('\n');
+                }
+            } else {
+                for (KnowledgeNodeService.PointRef ref : points) {
+                    sb.append('[').append(ref.nodeId()).append("] ").append(ref.path()).append('\n');
+                }
+            }
+        } else {
+            sb.append("\n（该学生尚未生成本学科的知识树，请依据作业内容自行标注所属单元、小节与知识点名称。）\n");
+        }
+
+        sb.append("\n只输出如下结构的 JSON，不要输出任何其他文字：\n")
+                .append("{\"summary\":\"整体学习建议，2~3句，指出薄弱知识点并鼓励\",\"items\":[{")
+                .append("\"seq\":1,\"result\":\"RIGHT\",\"question\":\"题干（保留关键信息）\",")
+                .append("\"studentAnswer\":\"学生作答\",");
+        if (linked) {
+            sb.append("\"pointIds\":[清单编号,可空],");
+        } else {
+            sb.append("\"chapter\":\"单元名\",\"section\":\"小节名\",\"knowledge\":\"知识点名\",");
+        }
+        sb.append("\"explanation\":\"1句话解析对错依据或核心思路\"}]}\n")
+                .append("要求：\n")
+                .append("1. 每道题一条 item，按题号顺序排列，不能遗漏；每道题都要有 explanation；\n")
+                .append("2. result 只能是 RIGHT（正确）、WRONG（错误）、UNCLEAR（图片模糊无法辨认）三者之一；\n");
+        if (linked) {
+            sb.append("3. pointIds 只能取上面清单中的编号，每题选 0~3 个最相关的，没有合适的用空数组；\n");
+        } else {
+            sb.append("3. chapter/section/knowledge 依据题目内容简要标注，无法判断就留空字符串；\n");
+        }
+        sb.append("4. 图片模糊、被遮挡或无法辨认的内容要明确标 UNCLEAR 并说明，绝对不要编造题目或答案；\n")
+                .append("5. 看不清学生写的什么就标 UNCLEAR，不要猜测；\n")
+                .append("6. 字符串内容用普通文本，不要使用 Markdown 符号、表格或 LaTeX。");
+        return sb.toString();
+    }
+
+    /** 去掉可能存在的 Markdown 代码块包裹，截取首个 { 到末个 } */
+    private String extractJson(String reply) {
+        int start = reply.indexOf('{');
+        int end = reply.lastIndexOf('}');
+        if (start < 0 || end <= start) {
+            throw new IllegalStateException("AI 返回内容不是 JSON，请重试批改");
+        }
+        return reply.substring(start, end + 1);
     }
 
     private List<ImageContent> validateAndConvert(MultipartFile[] images) {

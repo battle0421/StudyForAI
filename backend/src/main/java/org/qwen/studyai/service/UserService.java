@@ -10,6 +10,7 @@ import org.qwen.studyai.dto.ProfileRequest;
 import org.qwen.studyai.dto.StudentRequest;
 import org.qwen.studyai.dto.UserView;
 import org.qwen.studyai.exception.AuthenticationException;
+import org.qwen.studyai.repository.HomeworkReviewRepository;
 import org.qwen.studyai.repository.UserRepository;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -34,6 +35,7 @@ public class UserService {
     private final UserRepository userRepository;
     private final JwtService jwtService;
     private final KnowledgeTreeService knowledgeTreeService;
+    private final HomeworkReviewRepository homeworkReviewRepository;
 
     @Value("${studyai.auth.admin-username:admin}")
     private String adminUsername;
@@ -109,12 +111,13 @@ public class UserService {
         return findById(id);
     }
 
-    /** 删除学生，同时清空该学生的知识树（MySQL + Redis） */
+    /** 删除学生，同时清空该学生的知识树（MySQL + Redis + 节点）与批改历史 */
     public void deleteStudent(long id) {
         requireStudent(id);
         int cleared = knowledgeTreeService.clearCache(id);
+        homeworkReviewRepository.deleteByStudent(id);
         userRepository.delete(id);
-        log.info("已删除学生 id={}，同步清理知识树 {} 条", id, cleared);
+        log.info("已删除学生 id={}，同步清理知识树 {} 条及其批改历史", id, cleared);
     }
 
     /** 管理员重置学生密码 */

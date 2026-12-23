@@ -51,6 +51,7 @@ public class KnowledgeTreeService {
     private final ObjectMapper objectMapper;
     private final ExecutorService aiExecutor;
     private final KnowledgeTreeRepository knowledgeTreeRepository;
+    private final KnowledgeNodeService knowledgeNodeService;
     private final StringRedisTemplate redisTemplate;
 
     @Value("${studyai.knowledge-tree.redis-key-prefix:studyai:knowledge-tree:}")
@@ -222,12 +223,18 @@ public class KnowledgeTreeService {
         return null;
     }
 
-    /** 生成成功后写入 MySQL 和 Redis；任一存储失败不影响本次结果返回 */
+    /** 生成成功后写入 MySQL 和 Redis，并重建结构化节点表；任一存储失败不影响本次结果返回 */
     private void saveGenerated(long studentId, KnowledgeRequest req, String provider, String model,
                                String content, String redisKey) {
         try {
             knowledgeTreeRepository.upsert(studentId, req, provider, model, content);
             log.info("知识树已写入 MySQL：dimensions={}", dimensionKey(studentId, req));
+            // 同步重建 knowledge_node：批改关联知识点依赖稳定的节点 ID 与位置
+            Long treeId = knowledgeTreeRepository.findIdByDimensions(
+                    studentId, req.grade(), req.semester(), req.subject());
+            if (treeId != null) {
+                knowledgeNodeService.rebuild(treeId, studentId, content);
+            }
         } catch (Exception mysqlError) {
             log.error("知识树写入 MySQL 失败，将仅尝试写入 Redis：{}", mysqlError.getMessage(), mysqlError);
         }
@@ -256,6 +263,7 @@ public class KnowledgeTreeService {
         }
 
         int cleared = knowledgeTreeRepository.deleteByStudent(studentId);
+        knowledgeNodeService.clearNodes(studentId);
         log.info("MySQL 知识树缓存已清空：studentId={}, 共 {} 条", studentId, cleared);
         return cleared;
     }
